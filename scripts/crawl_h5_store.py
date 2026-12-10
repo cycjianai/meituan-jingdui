@@ -1,35 +1,36 @@
 #!/usr/bin/env python3
 """
-Meituan Shangou H5 Store Catalog Collector (Compliant Effortless Edition)
+Meituan Shangou H5 Store Catalog Collector (Compliant Shortest-Path & Account-Safety Edition)
 Part of the `meituanjingdui` skill.
 
-Built-in Pitfall Protections (100% Compliant — Zero Anti-Bot Spoofing or Evasion):
+Built-in Pitfall & Account-Safety Protections (100% Compliant — Zero Anti-Bot Spoofing or Evasion):
 1. Strict Compliance & Immediate Clean Stop:
    - Uses ONLY the user's manually logged-in regular Chrome tab on the target store page.
    - ZERO synthetic touch/mouse trajectory injection, ZERO cookie/fingerprint modification,
      ZERO DevTools manipulation, and ZERO multi-account rotation.
-   - Exit 42 immediately if gated by verification (`verify.meituan.com` / 418) after saving Excel.
-   - Exit 43 immediately if server returns HTTP 403/406 after saving Excel.
-   - Exit 44 cleanly before hitting per-account limits via Rolling-24h Soft-Cap Guard.
-2. Midnight & Session-Reload Pitfall Fixes:
-   - Rolling 24-hour quota ledger (`86400s` sliding window in `daily_quota.json`) so crossing `00:00`
-     midnight never resets the quota counter prematurely or overruns a single account's 24h allowance.
-   - Sticky `target_mmdd` persisted in `progress.json` so crossing `00:00` midnight or resuming next day
-     updates the SAME `{MMDD}{店铺名称}.xlsx` file instead of splitting into two dates.
-   - Dynamic `poi_id_str` refresh tolerance: Meituan re-encrypts `poi_id_str` across page reloads; if
-     `poi_name` and `address` match 100%, automatically updates `poi_id_str` while still blocking wrong branches.
-3. Smart Single-Account Quota Allocation & Zero-Config UX:
-   - Veteran vs Conservative account tiers (`--account-tier veteran|conservative`) to protect newer accounts.
-   - Auto-derives `--out-dir` (`./crawl_data/{店铺名称}`) and locks onto the open store tab if omitted.
-   - After Pass 1 (`L1 p=0`), calculates exact `smoothRender` batches (`sum(ceil(rem/30))`). When a large
-     store (3,000~4,000 SPUs) exceeds remaining `smooth` quota, automatically schedules high-yield L2
-     sub-category `p=0` clicks FIRST to offload big multi-sub-tag shelves, preserving `smoothRender` quota
-     for 0-sub-tag tail categories (`未分类`, `神价`, etc.).
+   - Exit 46 immediately if unsafe environment detected (open F12 DevTools `devtools://` or not logged in).
+   - Exit 45 immediately (0 requests) if account is within an active post-418/403 cooldown lock.
+   - Exit 42 immediately if gated by verification (`verify.meituan.com` / 418) after recording cooldown & saving Excel.
+   - Exit 43 immediately if server returns HTTP 403/406 or page shows Error#403 after recording escalating cooldown (24h->48h->72h).
+   - Exit 44 cleanly before hitting per-account limits via Rolling-24h + Consecutive-Day Auto-Tightening Guard.
+2. Shortest-Path Execution (Zero Wasted Requests):
+   - Zero-request Redux memory harvest before Pass 1 AND before L2 sub-category clicks.
+   - Pass 1 (`L1 p=0` only; `page_index >= 1` is permanently banned) scans each uncached L1 category ONCE.
+   - Small/medium stores skip L2 clicks completely and go straight to `smoothRender(batch=30)` full-30 batches.
+   - Large stores offload big categories via high-yield L2 `p=0` ONLY until remaining smooth batches fit safely
+     inside the 24h smooth allowance (2nd gate is the primary bottleneck: 85*30 = 2,550 SPUs/day).
+   - Incremental Excel export overlaps inside the inter-request sleep interval (keeps true network gap 68~88s
+     without wasting extra disk-I/O time).
+3. Multi-Day & Cross-Store Account Protection:
+   - Account-scoped rolling 72h ledger protects the same single account across multiple stores and days.
+   - Automatic Day-2 consecutive heavy-load tightening (92/85 -> 75/75; Day-3+ -> 60/60) prevents the
+     observed Day-2 81st-call 403 cliff and protects normal account shopping/ordering health.
+   - Explicit 4-window rate guards: inter-request 68~88s, 125s burst (<=3), 30m window (<=24), 62m window (<=38),
+     plus restart-aware 30-request 10-minute wave deep rest.
 """
 import argparse
 import asyncio
 import json
-import math
 import os
 import random
 import re
@@ -41,6 +42,24 @@ import urllib.request
 import websockets
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from safety_guard import (
+    ACCOUNT_TIER_PRESETS,
+    AccountSafetyLedger,
+    EXIT_COOLDOWN_ACTIVE,
+    EXIT_DAILY_CAP,
+    EXIT_ENV_UNSAFE,
+    EXIT_FORBIDDEN_403,
+    EXIT_VERIFY,
+    check_store_url_coords,
+    detect_page_block_signal,
+    fmt_duration_cn,
+    inspect_browser_tabs_env,
+    make_account_key,
+)
+
 EXPORT_EXCEL_PY = os.path.join(SCRIPT_DIR, 'export_competitor_excel.py')
 ANALYZE_STORE_PY = os.path.join(SCRIPT_DIR, 'analyze_competitor_store.py')
 
@@ -49,27 +68,6 @@ PROMO_TAB_KEYWORDS = (
     '满减', '爆品', '秒杀', '囤货', '买过', '常买', '优惠', '新品上新',
 )
 SKIP_VIRTUAL_TAGS = {'op0050'}
-
-ACCOUNT_TIER_PRESETS = {
-    'veteran': {
-        'min_delay': 68.0,
-        'max_delay': 88.0,
-        'hourly_cap': 38,
-        'wave_size': 30,
-        'wave_rest_sec': 600.0,
-        'max_sputag_24h': 92,
-        'max_smooth_24h': 85,
-    },
-    'conservative': {
-        'min_delay': 75.0,
-        'max_delay': 95.0,
-        'hourly_cap': 32,
-        'wave_size': 25,
-        'wave_rest_sec': 660.0,
-        'max_sputag_24h': 28,
-        'max_smooth_24h': 35,
-    },
-}
 
 
 def sanitize_store_slug(name):
@@ -136,35 +134,90 @@ async def eval_js(ws, msg_id, expr, timeout=25.0):
             return res.get('result', {}).get('value')
 
 
-async def verify_store_ready_or_stop(ws, msg_seq, store_lock, on_stop=None):
+READ_PAGE_STATE_JS = '''
+(() => {
+    const hasPages = typeof getCurrentPages === 'function' && getCurrentPages().length > 0;
+    const p = hasPages ? getCurrentPages()[0] : null;
+    const menuTabs = (p && p.data && Array.isArray(p.data.menuTabs)) ? p.data.menuTabs : [];
+    const poiInfo = (p && p.data && p.data.poiInfo) || {};
+    const cookieStr = String(document.cookie || '');
+    const hasAuth = /(?:^|;\\s*)(?:token|oops|mt_c_token)=/.test(cookieStr);
+    let rawUid = '';
+    const mUid = cookieStr.match(/(?:^|;\\s*)userId=([^;]+)/);
+    if (mUid && mUid[1]) rawUid = mUid[1];
+    if (!rawUid) {
+        try {
+            const su = localStorage.getItem('shangou_user') || '';
+            const m2 = su.match(/"userId"\\s*:\\s*"?(\\d+)"?/);
+            if (m2 && m2[1]) rawUid = m2[1];
+        } catch (e) {}
+    }
+    const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\\s+/g, ' ').slice(0, 320);
+    return {
+        url: location.href,
+        hasAuth,
+        rawUid,
+        hasPages,
+        menuLen: menuTabs.length,
+        poiIdStr: (p && p.data && p.data.poi_id_str) ? String(p.data.poi_id_str) : '',
+        poiName: poiInfo.name ? String(poiInfo.name) : '',
+        poiAddr: poiInfo.address ? String(poiInfo.address) : '',
+        viewportWidth: window.innerWidth || 0,
+        viewportHeight: window.innerHeight || 0,
+        bodyText,
+    };
+})()
+'''
+
+
+async def verify_store_ready_or_stop(ws, msg_seq, store_lock, account_ledger=None, on_stop=None):
     """
-    Verify once that the browser tab is on the locked store page.
-    - Immediately exits 42 if redirected to verify.meituan.com (never waits out challenges).
+    Verify once (0 network requests) that the browser tab is cleanly on the locked store page.
+    - Exits 42 if redirected to verify.meituan.com (records cooldown lock).
+    - Exits 43 if page displays Error#403 or account anomaly lock (records escalating cooldown lock).
+    - Exits 46 if not logged in.
     - Accepts Meituan's re-encrypted `poi_id_str` ONLY when both `poi_name` and `address` match 100%.
     """
     msg_seq += 1
-    state = await eval_js(ws, msg_seq, '''
-    (() => {
-        const hasPages = typeof getCurrentPages === 'function' && getCurrentPages().length > 0;
-        const p = hasPages ? getCurrentPages()[0] : null;
-        const menuLen = p && p.data && Array.isArray(p.data.menuTabs) ? p.data.menuTabs.length : 0;
-        const poiIdStr = p && p.data ? String(p.data.poi_id_str || '') : '';
-        const poiName = p && p.data && p.data.poiInfo ? String(p.data.poiInfo.name || '') : '';
-        const poiAddr = p && p.data && p.data.poiInfo ? String(p.data.poiInfo.address || '') : '';
-        return {url: location.href, hasPages, menuLen, poiIdStr, poiName, poiAddr};
-    })()
-    ''')
+    state = await eval_js(ws, msg_seq, READ_PAGE_STATE_JS)
     cur_url = (state or {}).get('url') or ''
-    if 'verify.meituan.com' in cur_url:
-        print(f"[STOP_ON_VERIFY] Page redirected to verification challenge ({cur_url[:90]}). Saving partial Excel and stopping immediately.", flush=True)
+    body_text = (state or {}).get('bodyText') or ''
+    block_kind, block_reason = detect_page_block_signal(cur_url, body_text)
+
+    if block_kind == 'verify':
+        cd = account_ledger.record_restriction('verify', cur_url[:120]) if account_ledger else None
+        extra = f" 已启用零试探冷却锁至 {cd['unlock_at_human']}（剩余 {cd['remaining_human']}）。" if cd else ""
+        print(f"[STOP_ON_VERIFY] {block_reason} ({cur_url[:90]}).{extra} 立即保存当前进度并停机。", flush=True)
         if on_stop:
             on_stop()
-        sys.exit(42)
+        sys.exit(EXIT_VERIFY)
+
+    if block_kind in ('page_403', 'account_locked'):
+        cd = account_ledger.record_restriction(block_kind, block_reason) if account_ledger else None
+        extra = f" 已启用第 {cd['level']} 阶梯零试探冷却锁至 {cd['unlock_at_human']}（{cd['reason']}）。" if cd else ""
+        print(f"[STOP_ON_403] {block_reason}.{extra} 立即保存当前进度并停机。", flush=True)
+        if on_stop:
+            on_stop()
+        sys.exit(EXIT_FORBIDDEN_403)
+
+    if block_kind == 'login_required' or not (state or {}).get('hasAuth'):
+        print(
+            "[STOP_ENV_UNSAFE] 当前页面未登录美团账号！请先在常规 Chrome 窄屏窗口（拉窄至 400~430px，绝不按 F12）手动完成登录："
+            "输入验证码时必须逐字键盘手打（严禁粘贴导致框架状态为空、点登录无反应），再从首页定位搜店进入目标门店。",
+            flush=True,
+        )
+        if on_stop:
+            on_stop()
+        sys.exit(EXIT_ENV_UNSAFE)
 
     if not state or not state.get('hasPages') or state.get('menuLen', 0) <= 0:
+        url_info = check_store_url_coords(cur_url)
+        hint = ''
+        if url_info['is_store_url'] and not url_info['has_coords']:
+            hint = '（检测到直达链接缺少 initialLng/initialLat 门店经纬度参数，会导致商品分类数为 0，请从美团首页定位搜店点入或补全经纬度。）'
         if on_stop:
             on_stop()
-        raise RuntimeError(f"Target store page is not open/ready in Chrome tab (url={cur_url[:90]}). Please open the store page first.")
+        raise RuntimeError(f"Target store page is not open/ready in Chrome tab (url={cur_url[:90]}).{hint}")
 
     actual_id = state.get('poiIdStr') or ''
     actual_name = state.get('poiName') or ''
@@ -206,9 +259,9 @@ async def verify_store_ready_or_stop(ws, msg_seq, store_lock, on_stop=None):
 
 class RollingQuotaLedger:
     """
-    Tracks both Rolling-24h (`86400s`) request timestamps and per-day counts in `daily_quota.json`.
-    Prevents `00:00` midnight rollover from resetting a single account's 24h safety cap.
-    Also stays backward-compatible with legacy `{"YYYY-MM-DD": {"sputag": N, "smooth": M}}` files.
+    Per-store Rolling-24h (`86400s`) quota ledger (`daily_quota.json`).
+    Combined with AccountSafetyLedger (`max(store, account)`) so crossing midnight or switching
+    stores on the same account never overruns single-account daily safety caps.
     """
     def __init__(self, path):
         self.path = path
@@ -229,7 +282,6 @@ class RollingQuotaLedger:
             self.data['events']['smooth'] = [float(t) for t in (ev.get('smooth') or []) if now - float(t) < 86400.0]
             self.data['daily'] = raw.get('daily') or {}
         elif isinstance(raw, dict):
-            # Migrate legacy date-keyed format conservatively for today
             today = time.strftime('%Y-%m-%d')
             self.data['daily'] = {k: v for k, v in raw.items() if isinstance(v, dict)}
             td = raw.get(today) or {}
@@ -282,23 +334,47 @@ def save_timestamps(ts_json):
         }, f)
 
 
+def _merged_window(local_list, account_ledger, window_sec, endpoint=None):
+    now = time.time()
+    pts = [t for t in local_list if now - t < window_sec]
+    if account_ledger is not None:
+        acc_pts = account_ledger.all_timestamps(window_sec=window_sec, endpoint=endpoint, now=now)
+        # Deduplicate near-identical timestamps written simultaneously to both ledgers
+        for t in acc_pts:
+            if not any(abs(t - x) < 1.5 for x in pts):
+                pts.append(t)
+    pts.sort()
+    return pts
+
+
 async def polite_sleep(
     req_counter, ts_json, endpoint='sputag_p0', export_cb=None, heartbeat_cb=None,
-    min_delay=68.0, max_delay=88.0, hourly_cap=38, wave_size=30, wave_rest_sec=600.0
+    account_ledger=None, min_delay=68.0, max_delay=88.0,
+    window_2m_cap=3, window_30m_cap=24, hourly_cap=38, wave_size=30, wave_rest_sec=600.0
 ):
-    """Pure time-based polite rate-limiting (zero synthetic DOM/touch events) with live progress heartbeats."""
-    await asyncio.sleep(random.uniform(min_delay, max_delay))
+    """
+    Pure time-based polite rate-limiting (zero synthetic DOM/touch events) with:
+    - True wall-clock inter-request gap enforcement (68~88s veteran / 75~95s conservative),
+      overlapping incremental Excel export inside the wait so disk I/O never wastes extra time.
+    - Cold-start natural settle pause (8~15s) ONLY when the account has already been idle >= target_delay.
+    - Restart-aware wave deep rest (every 30 continuous requests -> 10 min rest).
+    - 3-window sliding guards: 125s burst, 31m half-hour (<=24), 62m hourly (<=38).
+    """
+    ep_key = 'sputag' if endpoint == 'sputag_p0' else 'smooth'
 
-    if export_cb and req_counter > 0 and req_counter % 3 == 0:
+    # 1. Overlap periodic incremental Excel export BEFORE measuring remaining sleep time
+    if export_cb and req_counter > 1 and (req_counter - 1) % 5 == 0:
         export_cb()
 
-    if wave_size > 0 and wave_rest_sec > 0 and req_counter > 1 and (req_counter - 1) % wave_size == 0:
+    # 2. Restart-aware wave deep rest
+    cont_cnt = account_ledger.get_continuous_wave_count(wave_rest_sec) if account_ledger else max(0, req_counter - 1)
+    if wave_size > 0 and wave_rest_sec > 0 and cont_cnt > 0 and cont_cnt % wave_size == 0:
         rest_s = random.uniform(wave_rest_sec * 0.95, wave_rest_sec * 1.1)
         if export_cb:
             export_cb()
         now_str = time.strftime('%H:%M:%S')
         print(
-            f"⏳ [休眠保护 {now_str}] 已稳妥完成 {req_counter - 1} 次请求，进入 {rest_s/60:.1f} 分钟波次深休（保护单号安全，约 5 分钟后刷新休眠进度）...",
+            f"⏳ [休眠保护 {now_str}] 已稳妥连续完成 {cont_cnt} 次请求，进入 {rest_s/60:.1f} 分钟波次深休（保护单号安全，约 5 分钟后刷新休眠进度）...",
             flush=True,
         )
         if heartbeat_cb:
@@ -313,20 +389,47 @@ async def polite_sleep(
         if heartbeat_cb:
             heartbeat_cb(note=f"波次深休剩余{(rest_s - half_s)/60:.1f}m")
         await asyncio.sleep(rest_s - half_s)
+        if account_ledger:
+            account_ledger.reset_wave_count()
 
+    # 3. True wall-clock inter-request gap (always >= min_delay..max_delay between ANY two requests)
+    target_delay = random.uniform(min_delay, max_delay)
+    last_local = REQ_TIMESTAMPS[-1] if REQ_TIMESTAMPS else 0.0
+    last_acc = account_ledger.last_request_ts() if account_ledger else 0.0
+    last_ts = max(last_local, last_acc)
+    now = time.time()
+    if last_ts <= 0 or (now - last_ts) >= target_delay:
+        # Genuine cold start (account already idle longer than target_delay): natural browse settle pause
+        await asyncio.sleep(random.uniform(8.0, 15.0))
+    else:
+        rem_wait = target_delay - (now - last_ts)
+        if rem_wait > 0:
+            await asyncio.sleep(rem_wait)
+
+    # 4. Multi-window sliding rate guards (125s burst / 31m half-hour / 62m hourly)
     ep_list = SPUTAG_TIMESTAMPS if endpoint == 'sputag_p0' else SMOOTH_TIMESTAMPS
     ep_cap = min(55, int(hourly_cap))
     total_cap = min(58, max(ep_cap, int(hourly_cap) + 2))
     while True:
         now = time.time()
-        in_2m = [t for t in REQ_TIMESTAMPS if now - t < 125.0]
-        in_62m_ep = [t for t in ep_list if now - t < 3720.0]
-        in_62m_total = [t for t in REQ_TIMESTAMPS if now - t < 3720.0]
-        if len(in_2m) >= 3:
+        in_2m = _merged_window(REQ_TIMESTAMPS, account_ledger, 125.0, endpoint=None)
+        in_30m = _merged_window(REQ_TIMESTAMPS, account_ledger, 1860.0, endpoint=None)
+        in_62m_ep = _merged_window(ep_list, account_ledger, 3720.0, endpoint=ep_key)
+        in_62m_total = _merged_window(REQ_TIMESTAMPS, account_ledger, 3720.0, endpoint=None)
+
+        if len(in_2m) >= int(window_2m_cap):
             wait_2m = 126.0 - (now - in_2m[0]) + random.uniform(4.0, 8.0)
             if wait_2m > 0:
-                print(f"  [2m Rate Guard] {len(in_2m)} reqs in last 125s, sleeping {wait_2m:.1f}s...", flush=True)
+                print(f"  [2m Burst Guard] {len(in_2m)} reqs in last 125s (cap {window_2m_cap}), sleeping {wait_2m:.1f}s...", flush=True)
                 await asyncio.sleep(wait_2m)
+                continue
+        if len(in_30m) >= int(window_30m_cap):
+            wait_30m = 1865.0 - (now - in_30m[0]) + random.uniform(15.0, 30.0)
+            if wait_30m > 0:
+                if export_cb:
+                    export_cb()
+                print(f"  [30m Window Guard] {len(in_30m)} reqs in last 31m (safe cap {window_30m_cap} << 50 cliff), sleeping {wait_30m/60:.1f} mins...", flush=True)
+                await asyncio.sleep(wait_30m)
                 continue
         if len(in_62m_ep) >= ep_cap:
             wait_62m = 3725.0 - (now - in_62m_ep[0]) + random.uniform(20.0, 40.0)
@@ -371,7 +474,8 @@ def compute_remaining_smooth_batches(ordered_tabs, cat_map, seen_spus, unfetchab
 def estimate_eta_minutes(num_reqs, min_delay, max_delay, wave_size, wave_rest_sec):
     if num_reqs <= 0:
         return 0.0
-    avg_step = (min_delay + max_delay) / 2.0 + 4.0
+    # Export now overlaps inside the inter-request sleep, so per-request overhead is ~2.5s network round-trip
+    avg_step = (min_delay + max_delay) / 2.0 + 2.5
     waves = (num_reqs // wave_size) if (wave_size and wave_size > 0) else 0
     return (num_reqs * avg_step + waves * wave_rest_sec) / 60.0
 
@@ -383,6 +487,46 @@ def find_store_tab(tabs):
         if match:
             return match
     return None
+
+
+def realign_cat_map(cat_map, ordered_tabs):
+    """Auto-realign saved cat_map by normalized `tag` when store dynamically inserts/reorders L1 tabs."""
+    if not cat_map:
+        return cat_map, False
+    saved_by_tag = {
+        str(v.get('tag') or '').replace('_27', ''): v
+        for v in cat_map.values()
+        if isinstance(v, dict) and v.get('tag')
+    }
+    realigned_map = {}
+    shifted = False
+    for m in ordered_tabs:
+        norm_t = str(m.get('tag') or '').replace('_27', '')
+        prior_c = saved_by_tag.get(norm_t)
+        if not prior_c or not prior_c.get('allSortedSpuId'):
+            continue
+        if str(prior_c.get('idx')) != str(m['idx']):
+            shifted = True
+        old_subs_by_tag = {str(s.get('tag')): s for s in (prior_c.get('sub_tags') or []) if isinstance(s, dict)}
+        aligned_subs = []
+        for live_st in (m.get('sub_tags') or []):
+            prev_st = old_subs_by_tag.get(str(live_st.get('tag')), {})
+            st_entry = {'tag': live_st.get('tag'), 'name': live_st.get('name')}
+            if prev_st.get('allSortedSpuId'):
+                st_entry['allSortedSpuId'] = prev_st['allSortedSpuId']
+            aligned_subs.append(st_entry)
+        realigned_map[str(m['idx'])] = {
+            'idx': m['idx'],
+            'name': m['name'],
+            'tag': prior_c.get('tag', m['tag']),
+            'type': prior_c.get('type', m.get('type', 1)),
+            'is_promo': bool(m.get('_is_promo')),
+            'sub_idx': 0 if m['hasSub'] else -1,
+            'sub_tags': aligned_subs,
+            'allSortedSpuId': prior_c['allSortedSpuId'],
+        }
+    changed = shifted or len(realigned_map) != len(cat_map)
+    return (realigned_map if changed else cat_map), shifted
 
 
 async def run_crawler(args):
@@ -399,45 +543,154 @@ async def run_crawler(args):
             await bws.send(json.dumps({'id': 1, 'method': 'Browser.setDownloadBehavior', 'params': {'behavior': 'default'}}))
             await bws.recv()
 
+    env_info = inspect_browser_tabs_env(tabs)
+    has_devtools_tab = env_info['has_devtools']
+    has_bend_tab = env_info['has_bend_tabs']
+
+    if has_devtools_tab and not (args.inspect_only or args.plan):
+        print(
+            "[STOP_ENV_UNSAFE] 检测到已打开 F12 开发者工具窗口（devtools://）！\n"
+            "  美团前端 H5guard 会实时检测 devtools:// 窗口与桌面模拟特征，极易直接给账号打高危标记导致 403/锁号。\n"
+            "  请先彻底关闭 F12 面板（直接用鼠标把常规 Chrome 窗口拉窄到 400~430px 即可），再重新启动采集。",
+            flush=True,
+        )
+        sys.exit(EXIT_ENV_UNSAFE)
+
+    if has_bend_tab:
+        print("[ENV_WARN] 检测到同一 Chrome 窗口中同时打开了 B 端商家后台（shangoue/waimaie/qnh）；B 端会定时清理根域 token 导致 C 端 code=408 掉登，强烈建议为美团 H5 固定使用独立 --user-data-dir 目录。", flush=True)
+
     target = find_store_tab(tabs)
     if not target:
         raise RuntimeError(f"Could not find open Meituan H5 store tab in Chrome on port {args.port}. Please log in and open the store page first.")
 
-    has_devtools_tab = any('devtools://' in (t.get('url') or '') for t in tabs)
-    has_bend_tab = any(
-        any(h in (t.get('url') or '') for h in ('shangoue.meituan.com', 'waimaie.meituan.com', 'qnh.meituan.com'))
-        for t in tabs if t.get('type') == 'page'
-    )
-    if has_devtools_tab:
-        print("[ENV_WARN] Detected open F12 DevTools window (devtools://). Please close F12 to avoid abnormal environment flags!", flush=True)
-    if has_bend_tab:
-        print("[ENV_WARN] Detected B-end merchant tabs (shangoue/qnh) in the same Chrome window; using an isolated --user-data-dir for H5 prevents code=408 token conflicts.", flush=True)
-
     async with websockets.connect(target['webSocketDebuggerUrl'], max_size=50 * 1024 * 1024) as ws:
+        # Read-only initial state check (0 network requests)
+        init_state = await eval_js(ws, 1, READ_PAGE_STATE_JS)
+        account_key = make_account_key((init_state or {}).get('rawUid'), fallback_label=f"port_{args.port}")
+        account_ledger = AccountSafetyLedger(account_key)
+        eff_caps = account_ledger.effective_daily_caps(args.account_tier)
+        active_cd = account_ledger.active_cooldown()
+        url_coord_info = check_store_url_coords((init_state or {}).get('url', ''))
+        block_kind, block_reason = detect_page_block_signal(
+            (init_state or {}).get('url', ''),
+            (init_state or {}).get('bodyText', ''),
+        )
+
+        # Apply automatic consecutive-day tightening to runtime caps
+        if eff_caps['consecutive_heavy_days'] >= 1:
+            if args.max_sputag_daily > eff_caps['sputag']:
+                args.max_sputag_daily = eff_caps['sputag']
+            if args.max_smooth_daily > eff_caps['smooth']:
+                args.max_smooth_daily = eff_caps['smooth']
+
         if args.inspect_only:
-            state = await eval_js(ws, 1, '''
-            (() => {
-                const hasPages = typeof getCurrentPages === 'function' && getCurrentPages().length > 0;
-                const p = hasPages ? getCurrentPages()[0] : null;
-                const menuTabs = (p && p.data && Array.isArray(p.data.menuTabs)) ? p.data.menuTabs : [];
-                const poiInfo = (p && p.data && p.data.poiInfo) || {};
-                const hasAuth = /(?:^|;\\s*)(?:token|oops|mt_c_token)=/.test(document.cookie);
-                return {
-                    url: location.href,
-                    hasAuth,
-                    inStorePage: hasPages && menuTabs.length > 0,
-                    poi_name: poiInfo.name || '',
-                    poi_id_str: (p && p.data && p.data.poi_id_str) || '',
-                    address: poiInfo.address || '',
-                    l1_category_count: menuTabs.length
-                };
-            })()
-            ''')
-            if isinstance(state, dict):
-                state['hasDevToolsOpen'] = has_devtools_tab
-                state['hasBEndTabsOpen'] = has_bend_tab
-            print(json.dumps(state, ensure_ascii=False, indent=2), flush=True)
+            report = {
+                'url': (init_state or {}).get('url', ''),
+                'hasAuth': bool((init_state or {}).get('hasAuth')),
+                'inStorePage': bool((init_state or {}).get('hasPages') and (init_state or {}).get('menuLen', 0) > 0),
+                'poi_name': (init_state or {}).get('poiName', ''),
+                'poi_id_str': (init_state or {}).get('poiIdStr', ''),
+                'address': (init_state or {}).get('poiAddr', ''),
+                'l1_category_count': int((init_state or {}).get('menuLen', 0)),
+                'viewport': f"{(init_state or {}).get('viewportWidth', 0)}x{(init_state or {}).get('viewportHeight', 0)}",
+                'urlHasCoords': url_coord_info['has_coords'],
+                'hasDevToolsOpen': has_devtools_tab,
+                'hasBEndTabsOpen': has_bend_tab,
+                'blockSignal': block_kind,
+                'blockReason': block_reason,
+                'envSafeToRun': (not has_devtools_tab) and (block_kind is None) and bool((init_state or {}).get('hasAuth')) and (active_cd is None),
+                'accountSafety': {
+                    'accountKey': account_key,
+                    'tier': args.account_tier,
+                    'loadMode': eff_caps['mode'],
+                    'consecutiveHeavyDays': eff_caps['consecutive_heavy_days'],
+                    'effective24hCaps': {'sputag': args.max_sputag_daily, 'smooth': args.max_smooth_daily},
+                    'used24h': {
+                        'sputag': account_ledger.count_24h('sputag'),
+                        'smooth': account_ledger.count_24h('smooth'),
+                        'detail': account_ledger.count_24h('detail'),
+                    },
+                    'cooldownActive': active_cd,
+                },
+            }
+            print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
             return
+
+        if args.plan:
+            # 0-request shortest-path capacity & ETA forecast
+            poi_name = (init_state or {}).get('poiName') or args.poi_name or '未知门店'
+            poi_addr = (init_state or {}).get('poiAddr') or ''
+            out_dir = args.out_dir or os.path.join('.', 'crawl_data', sanitize_store_slug(args.poi_name or poi_name))
+            seen_spus = load_existing_spus(os.path.join(out_dir, 'spus.jsonl'))
+            cat_map = {}
+            cat_path = os.path.join(out_dir, 'categories.json')
+            if os.path.exists(cat_path):
+                try:
+                    cat_map = json.load(open(cat_path, 'r', encoding='utf-8'))
+                except Exception:
+                    cat_map = {}
+            store_q = RollingQuotaLedger(os.path.join(out_dir, 'daily_quota.json'))
+            spu_used = max(store_q.count_24h('sputag'), account_ledger.count_24h('sputag'))
+            sm_used = max(store_q.count_24h('smooth'), account_ledger.count_24h('smooth'))
+            rem_spu = max(0, args.max_sputag_daily - spu_used)
+            rem_sm = max(0, args.max_smooth_daily - sm_used)
+
+            l1_total = int((init_state or {}).get('menuLen', 0))
+            discovered_ids = {int(x) for v_c in cat_map.values() for x in (v_c.get('allSortedSpuId') or [])}
+            l1_uncached = max(0, l1_total - sum(1 for v_c in cat_map.values() if v_c.get('allSortedSpuId')))
+            fake_tabs = [{'idx': int(k)} for k in cat_map.keys() if str(k).isdigit()]
+            sm_needed = compute_remaining_smooth_batches(fake_tabs, cat_map, seen_spus, set()) if cat_map else 0
+            need_l2_offload = sm_needed > rem_sm and rem_spu > l1_uncached
+
+            print(f"\n================ 最短合规链路预检与产能规划（0 网络请求）================")
+            print(f"门店锁定: {poi_name} | 地址: {poi_addr or '未打开门店页'}")
+            print(f"环境体检: F12={'❌ 已打开(会拦截)' if has_devtools_tab else '✅ 未打开'} | "
+                  f"B端混开={'⚠️ 存在' if has_bend_tab else '✅ 独立干净'} | "
+                  f"窗口宽={(init_state or {}).get('viewportWidth', 0)}px | "
+                  f"登录={'✅ 正常' if (init_state or {}).get('hasAuth') else '❌ 未登录'}")
+            if block_kind:
+                print(f"页面拦截: ❌ {block_reason}")
+            if active_cd:
+                print(f"冷却锁定: 🚫 冷却中（第 {active_cd['level']} 阶梯）！剩余 {active_cd['remaining_human']}，解封时间 {active_cd['unlock_at_human']}（期间严禁试探）")
+            else:
+                print(f"冷却锁定: ✅ 无冷却锁，可正常启动")
+            print(f"账号档位: {args.account_tier} | 多日状态: {eff_caps['mode']}（连续前日高负荷天数={eff_caps['consecutive_heavy_days']}）")
+            print(f"24h 额度: 1号门 {spu_used}/{args.max_sputag_daily}（剩 {rem_spu}） · 2号门 {sm_used}/{args.max_smooth_daily}（剩 {rem_sm}）")
+            print(f"当前断点: 已发现 {len(discovered_ids)} 款 SPU | 已采 {len(seen_spus)} 款 | 待扫一级分类 ~{l1_uncached} 个")
+            if cat_map:
+                if need_l2_offload:
+                    est_l2 = min(max(0, rem_spu - l1_uncached), max(0, (sm_needed - rem_sm) * 2))
+                    planned_reqs = min(rem_spu, l1_uncached + est_l2) + min(rem_sm, sm_needed)
+                    route = f"大店分流链路：先用 1 号门高产二级分类分流大类（预计 {est_l2} 次），压进 2 号门额度后切 2 号门满 30 批收割"
+                else:
+                    planned_reqs = min(rem_spu, l1_uncached) + min(rem_sm, sm_needed)
+                    route = f"直线最短链路：跳过全部二级分类，直接走 2 号门 batch=30 满批收割（预计 {sm_needed} 批）"
+                eta_m = estimate_eta_minutes(planned_reqs, args.min_delay, args.max_delay, args.wave_size, args.wave_rest_sec)
+                one_day_ok = sm_needed <= rem_sm + max(0, rem_spu - l1_uncached) * 0.6
+                print(f"最短路径: {route}")
+                print(f"本轮预计: 约 {planned_reqs} 次请求，耗时 ~{eta_m:.0f} 分钟（约 {eta_m/60:.1f} 小时）| 本轮收官: {'✅ 预计一轮采完' if one_day_ok else '⏳ 超出单号24h安全容量，将在软上限(退出码44)优雅保号停机，满24h后同命令零重复续采'}")
+            else:
+                est_l1_m = estimate_eta_minutes(min(rem_spu, l1_total), args.min_delay, args.max_delay, args.wave_size, args.wave_rest_sec)
+                print(f"最短路径: 首次进店 -> 0 请求内存回收 -> 1 号门扫 {l1_total} 个一级分类（预计 ~{est_l1_m:.0f} 分钟）拿全店清单 -> 自动按规模选直线 2 号门或 L2 分流")
+            print("========================================================================\n", flush=True)
+            return
+
+        # Hard Cooldown Lock Gate before ANY network call
+        if active_cd:
+            print(
+                f"[COOLDOWN_LOCK_ACTIVE] 当前账号正处于第 {active_cd['level']} 阶梯零试探冷却保护期！\n"
+                f"  原因: {active_cd['reason']}\n"
+                f"  解封时间: {active_cd['unlock_at_human']}（剩余约 {active_cd['remaining_human']}）\n"
+                f"  为防重置美团滑动冷却计时器或升级封禁（影响账号正常下单），本脚本已拒绝发出任何请求并安全退出（退出码 {EXIT_COOLDOWN_ACTIVE}）。",
+                flush=True,
+            )
+            sys.exit(EXIT_COOLDOWN_ACTIVE)
+
+        if int((init_state or {}).get('viewportWidth', 0)) > 520:
+            print(
+                f"[ENV_TIP] 当前浏览器窗口较宽（{(init_state or {}).get('viewportWidth')}px），建议用鼠标将窗口拉窄至 400~430px（绝不按 F12）以保持标准手机 H5 比例。",
+                flush=True,
+            )
 
         msg_seq = 1
         store_lock = {
@@ -446,7 +699,7 @@ async def run_crawler(args):
             'locked_full_name': None,
             'locked_address': None,
         }
-        msg_seq, state = await verify_store_ready_or_stop(ws, msg_seq, store_lock)
+        msg_seq, state = await verify_store_ready_or_stop(ws, msg_seq, store_lock, account_ledger=account_ledger)
         actual_poi_name = state.get('poiName')
         actual_poi_addr = state.get('poiAddr')
 
@@ -479,9 +732,31 @@ async def run_crawler(args):
             sticky_mmdd = time.strftime('%m%d')
 
         quota_ledger = RollingQuotaLedger(daily_quota_json)
+
+        def used_24h(ep):
+            return max(quota_ledger.count_24h(ep), account_ledger.count_24h(ep))
+
+        def record_both_ledgers(ep):
+            quota_ledger.record(ep)
+            account_ledger.record_request(ep, wave_rest_sec=args.wave_rest_sec)
+
+        if eff_caps['consecutive_heavy_days'] == 1:
+            print(
+                f"[CONSECUTIVE_DAY2_GUARD] 检测到该账号前 24~48h 已执行高负荷采集，为防次日第 81 次触发 403 封条，"
+                f"已自动收紧今日 24h 安全软上限至 sputag≤{args.max_sputag_daily} / smooth≤{args.max_smooth_daily}！",
+                flush=True,
+            )
+        elif eff_caps['consecutive_heavy_days'] >= 2:
+            print(
+                f"[CONSECUTIVE_DAY3_GUARD] 检测到该账号已连续 2 天以上高负荷采集，已进一步自动收紧今日安全软上限至 "
+                f"sputag≤{args.max_sputag_daily} / smooth≤{args.max_smooth_daily}（建议本轮后给账号留出完整休息日以保护正常下单健康）！",
+                flush=True,
+            )
+
         print(
-            f"[Rolling-24h Quota ({args.account_tier})] sputag={quota_ledger.count_24h('sputag')}/{args.max_sputag_daily}, "
-            f"smooth={quota_ledger.count_24h('smooth')}/{args.max_smooth_daily} | Sticky Date: {sticky_mmdd}",
+            f"[Rolling-24h Quota ({args.account_tier}/{eff_caps['mode']})] "
+            f"sputag={used_24h('sputag')}/{args.max_sputag_daily}, "
+            f"smooth={used_24h('smooth')}/{args.max_smooth_daily} | Sticky Date: {sticky_mmdd}",
             flush=True,
         )
 
@@ -519,11 +794,22 @@ async def run_crawler(args):
             export_current_excel(run_analysis=True)
             out_f.close()
             if '418' in err_msg or 'verify' in err_msg.lower():
-                print(f"[STOP_ON_VERIFY] {context_label} encountered verification challenge ({err_msg}). Partial Excel & report saved; stopping immediately.", flush=True)
-                sys.exit(42)
+                cd = account_ledger.record_restriction('verify', f"{context_label}: {err_msg}")
+                print(
+                    f"[STOP_ON_VERIFY] {context_label} encountered verification challenge ({err_msg}). "
+                    f"已写零试探冷却锁至 {cd['unlock_at_human']}（剩余 {cd['remaining_human']}）。Partial Excel & report saved; stopping immediately.",
+                    flush=True,
+                )
+                sys.exit(EXIT_VERIFY)
             if '403' in err_msg or '406' in err_msg:
-                print(f"[STOP_ON_403] {context_label} encountered HTTP 403/406 restriction ({err_msg}). Partial Excel & report saved; stopping immediately.", flush=True)
-                sys.exit(43)
+                cd = account_ledger.record_restriction('403', f"{context_label}: {err_msg}")
+                print(
+                    f"[STOP_ON_403] {context_label} encountered HTTP 403/406 restriction ({err_msg}). "
+                    f"已启用第 {cd['level']} 阶梯零试探冷却锁至 {cd['unlock_at_human']}（{cd['reason']}）。"
+                    f"冷却期内绝不发送任何试探请求！Partial Excel & report saved; stopping immediately.",
+                    flush=True,
+                )
+                sys.exit(EXIT_FORBIDDEN_403)
             print(f"[STOP_ON_ERROR] {context_label} failed ({err_msg}). Partial Excel saved; exiting.", flush=True)
             sys.exit(1)
 
@@ -589,8 +875,8 @@ async def run_crawler(args):
         last_phase_info = {'phase': 'Pass1_L1_p0', 'step': 0, 'total': 0, 'idx': -1, 'name': '初始化'}
 
         def calc_run_eta_minutes(phase):
-            rem_spu_24h = max(0, args.max_sputag_daily - quota_ledger.count_24h('sputag'))
-            rem_sm_24h = max(0, args.max_smooth_daily - quota_ledger.count_24h('smooth'))
+            rem_spu_24h = max(0, args.max_sputag_daily - used_24h('sputag'))
+            rem_sm_24h = max(0, args.max_smooth_daily - used_24h('smooth'))
             if phase in ('DONE', 'PARTIAL_BY_DAILY_CAP'):
                 return 0.0
             rem_l1 = sum(1 for t in ordered_tabs if str(t['idx']) not in cat_map or not cat_map[str(t['idx'])].get('allSortedSpuId'))
@@ -610,8 +896,8 @@ async def run_crawler(args):
             coll = len(seen_spus)
             sku_rows = current_sku_row_count()
             pct = round(coll / tot_disc * 100.0, 1) if tot_disc > 0 else 0.0
-            spu_used = quota_ledger.count_24h('sputag')
-            sm_used = quota_ledger.count_24h('smooth')
+            spu_used = used_24h('sputag')
+            sm_used = used_24h('smooth')
             eta_m = calc_run_eta_minutes(phase)
             now_ts = time.time()
             now_hm = time.strftime('%H:%M:%S', time.localtime(now_ts))
@@ -632,6 +918,8 @@ async def run_crawler(args):
                     'poi_name': actual_poi_name,
                     'poi_address': actual_poi_addr,
                     'target_mmdd': sticky_mmdd,
+                    'account_tier': args.account_tier,
+                    'load_mode': eff_caps['mode'],
                     'step': step_num,
                     'total_steps': total_steps,
                     'current_l1_idx': idx,
@@ -690,40 +978,9 @@ async def run_crawler(args):
 
         # Auto-realign saved cat_map by normalized `tag` in case the store dynamically inserted/reordered L1 tabs
         if cat_map:
-            saved_by_tag = {
-                str(v.get('tag') or '').replace('_27', ''): v
-                for v in cat_map.values()
-                if isinstance(v, dict) and v.get('tag')
-            }
-            realigned_map = {}
-            shifted = False
-            for m in ordered_tabs:
-                norm_t = str(m.get('tag') or '').replace('_27', '')
-                prior_c = saved_by_tag.get(norm_t)
-                if not prior_c or not prior_c.get('allSortedSpuId'):
-                    continue
-                if str(prior_c.get('idx')) != str(m['idx']):
-                    shifted = True
-                old_subs_by_tag = {str(s.get('tag')): s for s in (prior_c.get('sub_tags') or []) if isinstance(s, dict)}
-                aligned_subs = []
-                for live_st in (m.get('sub_tags') or []):
-                    prev_st = old_subs_by_tag.get(str(live_st.get('tag')), {})
-                    st_entry = {'tag': live_st.get('tag'), 'name': live_st.get('name')}
-                    if prev_st.get('allSortedSpuId'):
-                        st_entry['allSortedSpuId'] = prev_st['allSortedSpuId']
-                    aligned_subs.append(st_entry)
-                realigned_map[str(m['idx'])] = {
-                    'idx': m['idx'],
-                    'name': m['name'],
-                    'tag': prior_c.get('tag', m['tag']),
-                    'type': prior_c.get('type', m.get('type', 1)),
-                    'is_promo': bool(m.get('_is_promo')),
-                    'sub_idx': 0 if m['hasSub'] else -1,
-                    'sub_tags': aligned_subs,
-                    'allSortedSpuId': prior_c['allSortedSpuId'],
-                }
-            if shifted or len(realigned_map) != len(cat_map):
-                cat_map = realigned_map
+            new_map, shifted = realign_cat_map(cat_map, ordered_tabs)
+            if new_map is not cat_map:
+                cat_map = new_map
                 with open(cat_map_json, 'w', encoding='utf-8') as cf:
                     json.dump(cat_map, cf, ensure_ascii=False, indent=2)
                 if shifted:
@@ -740,16 +997,21 @@ async def run_crawler(args):
                 emit_banner=True,
             )
 
+        preset = ACCOUNT_TIER_PRESETS[args.account_tier]
         pacing_kw = dict(
             heartbeat_cb=on_wave_heartbeat,
+            account_ledger=account_ledger,
             min_delay=args.min_delay,
             max_delay=args.max_delay,
+            window_2m_cap=preset['window_2m_cap'],
+            window_30m_cap=preset['window_30m_cap'],
             hourly_cap=args.hourly_cap,
             wave_size=args.wave_size,
             wave_rest_sec=args.wave_rest_sec,
         )
         print(
-            f"[Pacing ({args.account_tier})] delay={args.min_delay:.0f}~{args.max_delay:.0f}s, hourly_cap={args.hourly_cap}, "
+            f"[Pacing ({args.account_tier}/{eff_caps['mode']})] delay={args.min_delay:.0f}~{args.max_delay:.0f}s, "
+            f"30m_cap={preset['window_30m_cap']}, hourly_cap={args.hourly_cap}, "
             f"wave_size={args.wave_size}, wave_rest={args.wave_rest_sec/60:.1f}m",
             flush=True,
         )
@@ -791,16 +1053,19 @@ async def run_crawler(args):
                 print(f"[Pass1 {step_num}/{len(ordered_tabs)}] Cat[{idx}] {name}: {len(mem_cat['allSortedSpuId'])} IDs in memory (+{added_mem} SPUs, 0 reqs)", flush=True)
                 continue
 
-            if quota_ledger.count_24h('sputag') >= args.max_sputag_daily:
-                print(f"[DAILY_QUOTA_GUARD] spuTagProducts reached 24h soft cap ({quota_ledger.count_24h('sputag')}/{args.max_sputag_daily}). Saving Excel & report and stopping cleanly.", flush=True)
+            if used_24h('sputag') >= args.max_sputag_daily:
+                print(f"[DAILY_QUOTA_GUARD] spuTagProducts reached 24h soft cap ({used_24h('sputag')}/{args.max_sputag_daily}). Saving Excel & report and stopping cleanly.", flush=True)
                 export_current_excel(run_analysis=True)
                 out_f.close()
-                sys.exit(44)
+                sys.exit(EXIT_DAILY_CAP)
 
             req_counter += 1
             await polite_sleep(req_counter, ts_json, endpoint='sputag_p0', export_cb=export_current_excel, **pacing_kw)
-            msg_seq, _ = await verify_store_ready_or_stop(ws, msg_seq, store_lock, on_stop=lambda: export_current_excel(run_analysis=True))
-            quota_ledger.record('sputag')
+            msg_seq, _ = await verify_store_ready_or_stop(
+                ws, msg_seq, store_lock, account_ledger=account_ledger,
+                on_stop=lambda: export_current_excel(run_analysis=True),
+            )
+            record_both_ledgers('sputag')
 
             msg_seq += 1
             res = await eval_js(ws, msg_seq, f'''
@@ -841,10 +1106,10 @@ async def run_crawler(args):
 
         export_current_excel()
 
-        # ==================== SMART SINGLE-ACCOUNT QUOTA PLANNER ====================
-        # If total remaining smoothRender batches exceed remaining 24h smooth quota (large 3,000~4,000 SPU store),
-        # automatically run high-yield L2 sub-category `p=0` clicks FIRST to offload big multi-sub-tag categories,
-        # preserving precious `smoothRender` quota for 0-sub-tag / small tail categories!
+        # ==================== SMART SINGLE-ACCOUNT SHORTEST-PATH PLANNER ====================
+        # - Small/Medium stores (remaining smooth batches <= 24h smooth allowance): SKIP L2 completely!
+        # - Large stores (remaining smooth batches > 24h smooth allowance): offload high-yield L2 p=0 FIRST
+        #   (with 0-request memory check) until remaining smooth batches fit inside 24h smooth allowance.
         async def run_l2_pass(stop_when_smooth_fits=False):
             nonlocal msg_seq, req_counter
             for allow_low_yield in (False, True):
@@ -856,7 +1121,6 @@ async def run_crawler(args):
                     sub_tags_list = cinfo.get('sub_tags') or m.get('sub_tags') or []
                     sub_left = sum(1 for s_i, st in enumerate(sub_tags_list) if s_i > 0 and st.get('name') != '全部' and not st.get('allSortedSpuId'))
                     if len(missing_ids) >= 20 and sub_left > 0:
-                        # Prioritize big shelves (>=60 missing SPUs) first, then highest expected yield per sub-tag
                         candidates.append((1 if len(missing_ids) >= 60 else 0, len(missing_ids), len(missing_ids) / sub_left, m))
                 candidates.sort(key=lambda item: (-item[0], -item[1], -item[2]))
                 if not candidates:
@@ -876,20 +1140,46 @@ async def run_crawler(args):
                         if not [x for x in all_ids if x not in seen_spus and x not in unfetchable_ids]:
                             break
                         if stop_when_smooth_fits and args.max_smooth_daily > 0:
-                            rem_sm_cap = max(0, args.max_smooth_daily - quota_ledger.count_24h('smooth'))
+                            rem_sm_cap = max(0, args.max_smooth_daily - used_24h('smooth'))
                             cur_sm_need = compute_remaining_smooth_batches(ordered_tabs, cat_map, seen_spus, unfetchable_ids)
                             if cur_sm_need <= max(0, rem_sm_cap - 2):
                                 print(f"[Smart Planner] Remaining smoothRender batches ({cur_sm_need}) now fit safely within 24h smooth quota ({rem_sm_cap}) -> switching to smoothRender sweep!", flush=True)
                                 return
-                        if quota_ledger.count_24h('sputag') >= args.max_sputag_daily:
-                            print(f"[DAILY_QUOTA_GUARD] spuTagProducts reached 24h soft cap ({quota_ledger.count_24h('sputag')}/{args.max_sputag_daily}).", flush=True)
-                            return
 
                         st_name = st.get('name', '')
+
+                        # Zero-request memory check before spending a sputag call on this L2 sub-category
+                        msg_seq += 1
+                        mem_sub = await eval_js(ws, msg_seq, f'''
+                        (() => {{
+                            const p = getCurrentPages()[0];
+                            const c = p._getCachedData({idx}, {s_idx});
+                            if (!c) return {{skip_missing_slot: true, allSortedSpuId: [], spus: []}};
+                            return {{allSortedSpuId: c.allSortedSpuId || [], spus: c.spus || []}};
+                        }})()
+                        ''')
+                        if mem_sub and mem_sub.get('skip_missing_slot'):
+                            continue
+                        if mem_sub and len(mem_sub.get('allSortedSpuId') or []) > 0:
+                            st['allSortedSpuId'] = [int(x) for x in mem_sub['allSortedSpuId']]
+                            added_m = record_spus(mem_sub.get('spus') or [], idx, name, tag)
+                            with open(cat_map_json, 'w', encoding='utf-8') as cf:
+                                json.dump(cat_map, cf, ensure_ascii=False, indent=2)
+                            print(f"  -> [L2 mem] Cat[{idx}] {name} / Sub[{s_idx}] {st_name}: +{added_m} SPUs (0 reqs)", flush=True)
+                            progressed = True
+                            continue
+
+                        if used_24h('sputag') >= args.max_sputag_daily:
+                            print(f"[DAILY_QUOTA_GUARD] spuTagProducts reached 24h soft cap ({used_24h('sputag')}/{args.max_sputag_daily}).", flush=True)
+                            return
+
                         req_counter += 1
                         await polite_sleep(req_counter, ts_json, endpoint='sputag_p0', export_cb=export_current_excel, **pacing_kw)
-                        msg_seq, _ = await verify_store_ready_or_stop(ws, msg_seq, store_lock, on_stop=lambda: export_current_excel(run_analysis=True))
-                        quota_ledger.record('sputag')
+                        msg_seq, _ = await verify_store_ready_or_stop(
+                            ws, msg_seq, store_lock, account_ledger=account_ledger,
+                            on_stop=lambda: export_current_excel(run_analysis=True),
+                        )
+                        record_both_ledgers('sputag')
 
                         msg_seq += 1
                         res = await eval_js(ws, msg_seq, f'''
@@ -926,8 +1216,8 @@ async def run_crawler(args):
                     return
 
         needed_smooth = compute_remaining_smooth_batches(ordered_tabs, cat_map, seen_spus, unfetchable_ids)
-        rem_smooth_24h = max(0, args.max_smooth_daily - quota_ledger.count_24h('smooth'))
-        rem_sputag_24h = max(0, args.max_sputag_daily - quota_ledger.count_24h('sputag'))
+        rem_smooth_24h = max(0, args.max_smooth_daily - used_24h('smooth'))
+        rem_sputag_24h = max(0, args.max_sputag_daily - used_24h('sputag'))
         all_l1_ids = {int(sid) for v_cat in cat_map.values() for sid in (v_cat.get('allSortedSpuId') or [])}
         eta_m = estimate_eta_minutes(needed_smooth, args.min_delay, args.max_delay, args.wave_size, args.wave_rest_sec)
         print(
@@ -946,12 +1236,10 @@ async def run_crawler(args):
             export_current_excel()
 
         # ==================== PASS 1.5: Smooth pagination batch=30 (Full-30 Batches First!) ====================
-        # Always prioritize full 30-item batches across all categories before spending precious smooth quota
-        # on small 1~10 item category remainders. This maximizes single-account daily yield (+500~700 SPUs on large stores).
-        smooth_capped = bool(quota_ledger.count_24h('smooth') >= args.max_smooth_daily)
+        smooth_capped = bool(used_24h('smooth') >= args.max_smooth_daily)
         while not smooth_capped:
-            if quota_ledger.count_24h('smooth') >= args.max_smooth_daily:
-                print(f"[DAILY_QUOTA_GUARD] smoothRender reached 24h soft cap ({quota_ledger.count_24h('smooth')}/{args.max_smooth_daily}).", flush=True)
+            if used_24h('smooth') >= args.max_smooth_daily:
+                print(f"[DAILY_QUOTA_GUARD] smoothRender reached 24h soft cap ({used_24h('smooth')}/{args.max_smooth_daily}).", flush=True)
                 smooth_capped = True
                 break
 
@@ -965,7 +1253,6 @@ async def run_crawler(args):
                 if not missing_ids:
                     continue
                 batch_len = min(30, len(missing_ids))
-                # Sort key: largest batch_len (30 first!), then original shelf order_pos
                 cand_key = (batch_len, -order_pos)
                 if best_choice is None or cand_key > best_choice[0]:
                     best_choice = (cand_key, order_pos, m, all_ids, missing_ids)
@@ -979,8 +1266,11 @@ async def run_crawler(args):
             batch = [str(x) for x in missing_ids[:30]]
             req_counter += 1
             await polite_sleep(req_counter, ts_json, endpoint='smooth', export_cb=export_current_excel, **pacing_kw)
-            msg_seq, _ = await verify_store_ready_or_stop(ws, msg_seq, store_lock, on_stop=lambda: export_current_excel(run_analysis=True))
-            quota_ledger.record('smooth')
+            msg_seq, _ = await verify_store_ready_or_stop(
+                ws, msg_seq, store_lock, account_ledger=account_ledger,
+                on_stop=lambda: export_current_excel(run_analysis=True),
+            )
+            record_both_ledgers('smooth')
 
             msg_seq += 1
             res = await eval_js(ws, msg_seq, f'''
@@ -1022,21 +1312,21 @@ async def run_crawler(args):
                 print(f"  -> Cat[{idx}] {name} [batch={len(batch)}, cat_rem={rem_after}]: +{added} SPUs (unique={len(seen_spus)}, reqs={req_counter})", flush=True)
 
         # If smooth hit soft cap and sputag still has 24h allowance, run remaining L2 sub-categories
-        if smooth_capped and quota_ledger.count_24h('sputag') < args.max_sputag_daily:
+        if smooth_capped and used_24h('sputag') < args.max_sputag_daily:
             await run_l2_pass(stop_when_smooth_fits=False)
 
         export_current_excel(run_analysis=True)
         out_f.close()
         all_discovered_ids = {int(sid) for v_cat in cat_map.values() for sid in (v_cat.get('allSortedSpuId') or [])}
         missing_final = len([sid for sid in all_discovered_ids if sid not in seen_spus and sid not in unfetchable_ids])
-        if missing_final > 0 and (smooth_capped or quota_ledger.count_24h('sputag') >= args.max_sputag_daily):
+        if missing_final > 0 and (smooth_capped or used_24h('sputag') >= args.max_sputag_daily):
             save_progress('PARTIAL_BY_DAILY_CAP', len(ordered_tabs), len(ordered_tabs), -1, '本轮配额已满', emit_banner=True)
             print(
                 f"[PARTIAL_BY_DAILY_CAP] {actual_poi_name}: safely collected {len(seen_spus)} unique SPUs "
-                f"(remaining={missing_final}) within 24h single-account soft cap. Resume with same command tomorrow after 24h quota refreshes.",
+                f"(remaining={missing_final}) within 24h single-account soft cap. Resume with same command after 24h quota refreshes.",
                 flush=True,
             )
-            sys.exit(44)
+            sys.exit(EXIT_DAILY_CAP)
         save_progress('DONE', len(ordered_tabs), len(ordered_tabs), -1, '全店完成', emit_banner=True)
         print(
             f"[DONE] {actual_poi_name}: collected {len(seen_spus)} unique SPUs "
@@ -1128,12 +1418,13 @@ def enforce_mandatory_pacing_bounds(args, preset):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Meituan H5 Store Catalog Collector (Mandatory Slow-Sleep Edition)')
+    parser = argparse.ArgumentParser(description='Meituan H5 Store Catalog Collector (Compliant Shortest-Path & Account-Safety Edition)')
     parser.add_argument('--port', type=int, default=9222, help='Chrome remote debugging port (default: 9222)')
-    parser.add_argument('--inspect-only', action='store_true', help='Only inspect open Meituan H5 store tab and exit')
+    parser.add_argument('--inspect-only', action='store_true', help='Only inspect open Meituan H5 store tab, env safety & account ledger (0 requests)')
+    parser.add_argument('--plan', action='store_true', help='Print shortest-path execution plan, quota & ETA forecast (0 requests) and exit')
     parser.add_argument('--status', action='store_true', help='Print formatted live progress summary from progress.json (0 network calls) and exit')
     parser.add_argument('--account-tier', choices=('veteran', 'conservative'), default='veteran',
-                        help="'veteran' (default: >=68~88s, <=38/h, <=92/85 24h caps) or 'conservative' for newer accounts (>=75~95s, <=32/h, <=28/35 24h caps)")
+                        help="'veteran' (default: high-activity old account >=68~88s, <=38/h, <=92/85 Day1 / <=75/75 Day2) or 'conservative' (new/low-activity >=75~95s, <=32/h, <=28/35)")
     parser.add_argument('--poi-id-str', type=str, default=None, help='Optional expected poi_id_str (auto-detected from open store tab if omitted)')
     parser.add_argument('--poi-name', type=str, default=None, help='Optional expected store name substring (auto-detected if omitted)')
     parser.add_argument('--out-dir', type=str, default=None, help='Directory for checkpoint files (defaults to ./crawl_data/{店铺名称})')
@@ -1145,8 +1436,8 @@ def main():
     parser.add_argument('--hourly-cap', type=int, default=None, help='Max requests per 62-minute window (hard-clamped <= 38 veteran / <= 32 conservative)')
     parser.add_argument('--wave-size', type=int, default=None, help='Requests per wave before deep pause (hard-clamped <= 30 veteran / <= 25 conservative)')
     parser.add_argument('--wave-rest-sec', type=float, default=None, help='Deep pause duration in seconds (hard-clamped >= 600s veteran / >= 660s conservative)')
-    parser.add_argument('--max-sputag-daily', type=int, default=None, help='24h cap for spuTagProducts (0..92 veteran / 0..28 conservative; 0 skips sputag)')
-    parser.add_argument('--max-smooth-daily', type=int, default=None, help='24h cap for requestSmoothSpus (0..85 veteran / 0..35 conservative; 0 skips smooth)')
+    parser.add_argument('--max-sputag-daily', type=int, default=None, help='24h cap for spuTagProducts (0..92 Day1 / auto-tightened <=75 Day2 veteran; 0..28 conservative)')
+    parser.add_argument('--max-smooth-daily', type=int, default=None, help='24h cap for requestSmoothSpus (0..85 Day1 / auto-tightened <=75 Day2 veteran; 0..35 conservative)')
     args = parser.parse_args()
     if args.status:
         print_live_status(args.out_dir)
